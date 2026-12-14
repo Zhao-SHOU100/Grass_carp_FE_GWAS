@@ -1,0 +1,687 @@
+#!/bin/bash
+
+# ============================================================
+# Grass carp GWAS pipeline
+# Analysis workflow:
+# VCF QC -> chromosome rename -> Beagle
+# -> HWE -> LD decay -> LD pruning
+# -> PCA / ADMIXTURE -> GLM / MLM / FarmCPU -> PVE
+# ============================================================
+
+set -e
+set -o pipefail
+
+
+# ============================================================
+# 0. PATH CONFIGURATION
+# ============================================================
+
+PROJECT="/data/yinglu/grassCarp/Web_Report/Up_load/10.cc_new/GrassCarp_GWAS"
+DATA="${PROJECT}/00.data"
+SCRIPT="${PROJECT}/scripts"
+
+QC="${PROJECT}/01.qc"
+PLINK_DIR="${PROJECT}/02.plink"
+PCA_DIR="${PROJECT}/03.pca_admixture"
+LD_DIR="${PROJECT}/04.lddecay"
+GLM_DIR="${PROJECT}/05.GWAS_GLM"
+GWAS_DIR="${PROJECT}/06.GWAS_MLM_FarmCPU"
+PVE_DIR="${PROJECT}/07.PVE"
+
+# Input files
+RAW_VCF="${DATA}/Ctenopharyngodon_idella.raw.filter.snp.vcf"
+CHROM_RENAME="${DATA}/chromosome.rename.txt"
+P_LIST="${DATA}/P.txt"
+R_LIST="${DATA}/R.txt"
+PR_LIST="${DATA}/P-R.txt"
+PHENO="${DATA}/grassCarp.phen"
+
+# software
+BEAGLE="/home/software/Beagle5.2/beagle5.2.jar"
+POPLDDECAY="/home/software/PopLDdecay-3.41/bin"
+
+# Create output directories
+mkdir -p "$QC" "$PLINK_DIR" "$PCA_DIR" "$LD_DIR" \
+         "$GLM_DIR" "$GWAS_DIR" "$PVE_DIR"
+
+
+# ============================================================
+# 1. VCFTOOLS INITIAL QC
+# ============================================================
+
+echo "============================================================"
+echo "Step 1: VCFtools initial QC"
+echo "============================================================"
+
+cd "$QC"
+
+vcftools \
+    --vcf "$RAW_VCF" \
+    --recode \
+    --recode-INFO-all \
+    --stdout \
+    --maf 0.01 \
+    --max-missing 0.9 \
+    > Cid.raw.vcfFilter.snp.vcf \
+    2> Cid_softfilter.log
+
+
+# ============================================================
+# 2. RENAME CHROMOSOME IDs
+# ============================================================
+
+echo "============================================================"
+echo "Step 2: Rename chromosome IDs"
+echo "============================================================"
+
+bcftools annotate \
+    --rename-chrs "$CHROM_RENAME" \
+    -I +'%CHROM:%POS:%REF:%FIRST_ALT' \
+    -Ou \
+    -o Cid.raw.vcfFilter.snp.rename.vcf \
+    Cid.raw.vcfFilter.snp.vcf
+
+# ============================================================
+# 3. BEAGLE GENOTYPE IMPUTATION
+# ============================================================
+
+echo "============================================================"
+echo "Step 3: Beagle genotype imputation"
+echo "============================================================"
+
+java -Xmx16g \
+    -jar "$BEAGLE" \
+    gt=Cid.raw.vcfFilter.snp.rename.vcf \
+    out=Cid.beagle \
+    nthreads=8
+
+# ============================================================
+# 4. PLINK HWE FILTERING
+# ============================================================
+
+echo "============================================================"
+echo "Step 4: PLINK HWE filtering"
+echo "============================================================"
+
+plink \
+    --vcf Cid.raw.vcfFilter.snp.rename.vcf \
+    --hwe 1e-6 \
+    --make-bed \
+    --out Cid_qc
+
+# convert PLINK format to vcf
+plink \
+    --bfile Cid_qc \
+    --recode vcf-iid \
+    --out Cid_qc
+
+# calculate Fst
+vcftools \
+    --vcf Cid_qc.vcf \
+    --weir-fst-pop ../00.data/P.txt \
+    --weir-fst-pop ../00.data/R.txt \
+    --out Cid_P_vs_R
+
+# Copy PLINK files to the 02.PLINK directory
+cp Cid_qc.bed Cid_qc.bim Cid_qc.fam "$PLINK_DIR/"
+
+
+# ============================================================
+# 5. LD DECAY ANALYSIS
+# ============================================================
+
+echo "============================================================"
+echo "Step 5: LD decay analysis"
+echo "============================================================"
+
+cd "$LD_DIR"
+
+ln -sf "$QC/Cid_qc.vcf" ./
+
+# P-R population
+"$POPLDDECAY/PopLDdecay" \
+    -InVCF Cid_qc.vcf \
+    -SubPop "$PR_LIST" \
+    -OutStat P-R_Lddeacy
+
+# P population
+"$POPLDDECAY/PopLDdecay" \
+    -InVCF Cid_qc.vcf \
+    -SubPop "$P_LIST" \
+    -OutStat P_Lddeacy
+
+# R population
+"$POPLDDECAY/PopLDdecay" \
+    -InVCF Cid_qc.vcf \
+    -SubPop "$R_LIST" \
+    -OutStat R_Lddeacy
+
+
+# Draw multi-population LD decay plot
+cat > Lddecay.draw.List << EOF
+P_Lddeacy.stat.gz P blue
+R_Lddeacy.stat.gz R red
+P-R_Lddeacy.stat.gz all black
+EOF
+
+unset PERL5LIB
+
+perl "$POPLDDECAY/Plot_MultiPop.pl" \
+    -inList Lddecay.draw.List \
+    -output Cid_LDdecay
+
+
+# ============================================================
+# 6. LD PRUNING
+# ============================================================
+
+echo "============================================================"
+echo "Step 6: LD pruning"
+echo "============================================================"
+
+cd "$PLINK_DIR"
+
+plink \
+    --bfile Cid_qc \
+    --indep-pairwise 150 10 0.2 \
+    --out Cid_prune
+
+# Extract SNPs retained after LD pruning
+plink \
+    --bfile Cid_qc \
+    --extract Cid_prune.prune.in \
+    --make-bed \
+    --out Cid_pruned
+
+
+# ============================================================
+# 7. PCA ANALYSIS
+# ============================================================
+
+echo "============================================================"
+echo "Step 7: PCA analysis"
+echo "============================================================"
+
+cd "$PCA_DIR"
+
+ln -sf "$PLINK_DIR/Cid_pruned.bed" .
+ln -sf "$PLINK_DIR/Cid_pruned.bim" .
+ln -sf "$PLINK_DIR/Cid_pruned.fam" .
+
+plink \
+    --threads 8 \
+    --bfile Cid_pruned \
+    --pca 10 \
+    --out Cid_pca
+
+# Generate group information
+awk 'BEGIN{print "IID\tGroup"}
+{
+    group = substr($1, 1, 1);
+    print $1"\t"group
+}' Cid_pca.eigenvec > group_info.txt
+
+# PCA plotting
+Rscript "$SCRIPT/pca_plot3D.R" \
+    Cid_pca.eigenvec \
+    Cid_pca.eigenval \
+    group_info.txt \
+    Cid_pca
+
+
+# ============================================================
+# 8. ADMIXTURE ANALYSIS
+# ============================================================
+
+echo "============================================================"
+echo "Step 8: ADMIXTURE analysis"
+echo "============================================================"
+
+# Run ADMIXTURE from K=1 to K=10
+for i in {1..10}; do
+
+    admixture \
+        -C 0.01 \
+        --cv \
+        Cid_pruned.bed \
+        ${i} \
+        -j10 \
+        &> Cid1_admixture.log${i}
+
+done
+
+
+# Draw ADMIXTURE bar plots
+Rscript "$SCRIPT/admixture_multiK.R" \
+        ./ \
+        10
+
+
+
+# Extract CV errors
+grep "CV error" Cid1_admixture.log{1..10} \
+    | awk '{print $3"\t"$4}' \
+    | sed 's/[():]//g' \
+    | sed 's/K=//g' \
+    > CV_error.txt
+
+# Draw CV error plot
+Rscript "$SCRIPT/CVerror.R" CV_error.txt
+
+
+# ============================================================
+# 9. GLM MODEL USING PLINK2
+# ============================================================
+
+echo "============================================================"
+echo "Step 9: GLM GWAS"
+echo "============================================================"
+
+cd "$GLM_DIR"
+
+# Link PCA eigenvectors
+ln -sf "$PCA_DIR/Cid_pca.eigenvec" .
+ln -sf "$PCA_DIR/Cid_pca.eigenval" .
+
+# Add header to eigenvec file
+sed '1i FID\tIID\tPC1\tPC2\tPC3\tPC4\tPC5\tPC6\tPC7\tPC8\tPC9\tPC10' \
+    Cid_pca.eigenvec > Cid_pca.eigenvec1
+
+# GLM association analysis
+plink2 \
+    --bfile "$PLINK_DIR/Cid_qc" \
+    --pheno "$PHENO" \
+    --glm \
+    --out Cid_qc_GLM \
+    --covar Cid_pca.eigenvec1 \
+    --covar-name PC1,PC2,PC3,PC4,PC5,PC6,PC7,PC8,PC9,PC10 \
+    --chr-set 24 no-x no-y no-xy no-mt
+
+# Extract SNP ID, BETA, SE and P
+awk '{
+    if($0~/^#/){next}
+    if($10=="ADD"){
+        print $3"\t"$12"\t"$13"\t"$15
+    }
+}' Cid_qc_GLM.PHENO1.glm.linear \
+    > Cid_qc_GLM.PHENO1.glm.linear.ps
+
+# Generate map file
+awk '{
+    if($0~/^#/){next}
+    if($10=="ADD"){
+        print $1"\t"$3"\t0\t"$2
+    }
+}' Cid_qc_GLM.PHENO1.glm.linear \
+    > Cid_qc_GLM.PHENO1.glm.linear.map
+
+# Draw GLM Manhattan and QQ plots
+Rscript "$SCRIPT/GWAS_QQAndManhattan_tiff.R" \
+    Cid_qc_GLM.PHENO1.glm.linear.ps \
+    Cid_qc_GLM.PHENO1.glm.linear.map \
+    Cid_qc_GLM
+
+
+# ============================================================
+# 10. MLM MODEL USING EMMAX
+# ============================================================
+
+echo "============================================================"
+echo "Step 10: MLM GWAS using EMMAX"
+echo "============================================================"
+
+cd "$GWAS_DIR"
+
+# Link PLINK files
+ln -sf "$PLINK_DIR/Cid_qc.bed" .
+ln -sf "$PLINK_DIR/Cid_qc.bim" .
+ln -sf "$PLINK_DIR/Cid_qc.fam" .
+
+ln -sf "$PCA_DIR/Cid_pruned.fam" .
+ln -sf "$PCA_DIR/Cid_pruned.3.Q" .
+
+# Generate Q3 file (retained for the original workflow)
+awk '{print $1"\t"$2}' Cid_pruned.fam \
+    | paste -d "\t" - Cid_pruned.3.Q \
+    > Cid_pruned.fam.Q3
+
+# Generate PLINK map file
+plink \
+    --bfile Cid_qc \
+    --recode \
+    --out Cid_qc
+
+# Extract allele information
+awk '{print $2"\t"$NF}' Cid_qc.bim \
+    > Cid_SNPRef.txt
+
+# Set A1 allele and generate EMMAX transposed genotype files
+plink \
+    --bfile Cid_qc \
+    --a1-allele Cid_SNPRef.txt \
+    --recode 12 \
+    --transpose \
+    --output-missing-genotype 0 \
+    --out Cid_emmax_ALT_effect
+
+# Calculate kinship matrix
+emmax-kin \
+    -v \
+    -d 10 \
+    Cid_emmax_ALT_effect
+
+# EMMAX association analysis
+emmax \
+    -v \
+    -d 10 \
+    -t Cid_emmax_ALT_effect \
+    -p "$PHENO" \
+    -k Cid_emmax_ALT_effect.aBN.kinf \
+    -o Cid_qc_MLM
+
+
+# Other parameters
+# emmax -v -d 10 \
+#     -t Cid_emmax_ALT_effect \
+#     -p "$PHENO" \
+#     -k Cid_emmax_ALT_effect.aBN.kinf \
+#     -c Cid_pca.eigenvec \
+#     -o Cid_qc_MLM
+#
+# emmax -v -d 10 \
+#     -t Cid_emmax_ALT_effect \
+#     -p "$PHENO" \
+#     -k Cid_emmax_ALT_effect.aBN.kinf \
+#     -c Cid_pruned.fam.Q3 \
+#     -o Cid_qc_MLM
+
+# Generate map file for plotting
+cp Cid_emmax_ALT_effect.map Cid_emmax.map
+
+# Draw MLM Manhattan and QQ plots
+Rscript "$SCRIPT/GWAS_QQAndManhattan_tiff.R" \
+    Cid_qc_MLM.ps \
+    Cid_emmax.map \
+    Cid_qc_MLM
+
+
+# ============================================================
+# 11. FarmCPU MODEL USING rMVP
+# ============================================================
+
+echo "============================================================"
+echo "Step 11: FarmCPU GWAS using rMVP"
+echo "============================================================"
+
+cd "$GWAS_DIR"
+
+# Prepare phenotype file
+awk '{print $2"\t"$3}' "$PHENO" > tmp.phen
+
+sed -i '1i IID\tpheno1' tmp.phen
+
+# Prepare map file
+awk '{print $2"\t"$1"\t"$4}' Cid_qc.map > Cid_qc.map1
+
+sed -i '1i SNP\tCHROM\tPOS' Cid_qc.map1
+
+# Run rMVP
+conda activate RrMVP
+
+Rscript "$SCRIPT/rMVP.R" \
+    tmp.phen \
+    Cid_qc \
+    Cid_qc.map1
+
+conda deactivate
+
+
+# Extract FarmCPU results
+sed 's/"//g' pheno1.FarmCPU.csv \
+    | sed 's/,/\t/g' \
+    | awk '{
+        if(NR==1){next}
+        print $1"\t"$5"\t"$6"\t"$7
+    }' \
+    > pheno1.FarmCPU.ps
+
+# Generate FarmCPU map file
+sed 's/"//g' pheno1.FarmCPU.csv \
+    | sed 's/,/\t/g' \
+    |awk '{
+        if(NR==1){next}
+        print $2"\t"$1"\t0\t"$3
+    }' \
+    > pheno1.FarmCPU.map
+
+
+# Draw FarmCPU Manhattan and QQ plots
+Rscript "$SCRIPT/GWAS_QQAndManhattan_tiff_13.R" \
+    pheno1.FarmCPU.ps \
+    pheno1.FarmCPU.map \
+    Cid_qc_FarmCPU
+
+
+# ============================================================
+# 12. MERGE GWAS RESULTS
+# ============================================================
+
+echo "============================================================"
+echo "Step 12: Merge GLM, MLM and FarmCPU results"
+echo "============================================================"
+
+cd "$PVE_DIR"
+
+# Copy result files
+cp "$GLM_DIR/Cid_qc_GLM.PHENO1.glm.linear" .
+cp "$GWAS_DIR/Cid_qc_MLM.ps" .
+cp "$GWAS_DIR/pheno1.FarmCPU.csv" .
+
+# GLM: ID, beta, SE, P
+awk 'BEGIN{
+    print "ID\tGLM_Beta\tGLM_SE\tGLM_P"
+}
+{
+    if($10=="ADD"){
+        print $3"\t"$12"\t"$13"\t"$15
+    }
+}' Cid_qc_GLM.PHENO1.glm.linear \
+    > Cid_qc_GLM.PHENO1.glm.linear.ps1
+
+# MLM: add header
+sed '1i ID\tMLM_BETA\tMLM_SE\tMLM_P' \
+    Cid_qc_MLM.ps \
+    > Cid_qc_MLM.ps1
+
+# FarmCPU: ID, MAF, beta, SE, P
+sed 's/"//g' pheno1.FarmCPU.csv \
+    | sed 's/,/\t/g' \
+    | awk 'BEGIN{
+        print "ID\tFarmCPU_MAF\tFarmCPU_Beta\tFarmCPU_SE\tFarmCPU_P"
+    }
+    {
+        if(NR>1){
+            print $1"\t"$4"\t"$5"\t"$6"\t"$7
+        }
+    }' \
+    > pheno1.FarmCPU.ps1
+
+
+# ============================================================
+# 13. CALCULATE PVE
+# ============================================================
+
+echo "============================================================"
+echo "Step 13: Calculate PVE"
+echo "============================================================"
+
+# Merge MLM and GLM
+python "$SCRIPT/merge_ID.py" \
+    Cid_qc_MLM.ps1 \
+    Cid_qc_GLM.PHENO1.glm.linear.ps1 \
+    New_Cid_GLM-MLM
+
+# Merge FarmCPU results
+python "$SCRIPT/merge_ID.py" \
+    pheno1.FarmCPU.ps1 \
+    New_Cid_GLM-MLM.tab \
+    New_Cid_GLM-MLM-FarmCPU
+
+# Calculate PVE
+cp $SCRIPT/Calculate_PVE.R ./
+Rscript ./Calculate_PVE.R
+
+echo "============================================================"
+echo "GWAS pipeline completed!"
+echo "============================================================"
+
+
+POP_GWAS="${PROJECT}/08.Population_adjusted_GWAS"
+mkdir -p "$POP_GWAS"
+
+cd "$POP_GWAS"
+
+awk '{print $1"\t0"}' "$P_LIST" > Population.txt
+awk '{print $1"\t1"}' "$R_LIST" >> Population.txt
+
+## GLM with additional population covariate
+cp "$GLM_DIR"/Cid_pca.eigenvec1 .
+
+# Prepare combined covariate file
+awk 'BEGIN{OFS="\t"}
+NR==1{
+    print $0,"Population"
+    next
+}
+{
+    print $0
+}' Cid_pca.eigenvec1 > Cid_pca_population.txt
+
+awk 'BEGIN{OFS="\t"}
+FNR==NR{
+    pop[$1]=$2
+    next
+}
+FNR==1{
+    print $0
+    next
+}
+{
+    print $0,pop[$2]
+}' "$POP_GWAS/Population.txt" Cid_pca_population.txt \
+    > Cid_pca_population.final.txt
+
+plink2 \
+    --bfile "$PLINK_DIR/Cid_qc" \
+    --pheno "$PHENO" \
+    --glm \
+    --out Cid_qc_GLM_Population \
+    --covar Cid_pca_population.final.txt \
+    --covar-name PC1,PC2,PC3,PC4,PC5,PC6,PC7,PC8,PC9,PC10,Population \
+    --chr-set 24 no-x no-y no-xy no-mt
+
+# Extract SNP ID, BETA, SE and P
+awk '{
+    if($0~/^#/){next}
+    if($10=="ADD"){
+        print $3"\t"$12"\t"$13"\t"$15
+    }
+}' Cid_qc_GLM_Population.PHENO1.glm.linear \
+    > Cid_qc_GLM_Population.PHENO1.glm.linear.ps
+
+# Generate map file
+awk '{
+    if($0~/^#/){next}
+    if($10=="ADD"){
+        print $1"\t"$3"\t0\t"$2
+    }
+}' Cid_qc_GLM_Population.PHENO1.glm.linear \
+    > Cid_qc_GLM_Population.PHENO1.glm.linear.map
+
+# Draw GLM Manhattan and QQ plots
+Rscript "$SCRIPT/GWAS_QQAndManhattan_tiff.R" \
+    Cid_qc_GLM_Population.PHENO1.glm.linear.ps \
+    Cid_qc_GLM_Population.PHENO1.glm.linear.map \
+    Cid_qc_GLM_Population
+
+
+## MLM with additional population covariate
+cp "$GWAS_DIR"/Cid_emmax_ALT_effect.aBN.kinf .
+
+# Prepare EMMAX covariate file
+awk 'BEGIN{OFS="\t"}
+{
+    print $1,$2
+}' "$GWAS_DIR"/Cid_emmax_ALT_effect.tfam \
+    > Cid_emmax_population.txt
+
+awk 'BEGIN{OFS="\t"}
+FNR==NR{
+    pop[$1]=$2
+    next
+}
+{
+    print $0,pop[$1]
+}' "$POP_GWAS/Population.txt" Cid_emmax_population.txt \
+    > Cid_emmax_population.final.txt
+
+paste -d "\t" Cid_emmax_population.final.txt \
+              $PCA_DIR/Cid_pruned.3.Q > Cid_emmax_population_withQ3.txt
+
+emmax \
+    -v \
+    -d 10 \
+    -t "$GWAS_DIR"/Cid_emmax_ALT_effect \
+    -p "$PHENO" \
+    -k Cid_emmax_ALT_effect.aBN.kinf \
+    -c Cid_emmax_population_withQ3.txt \
+    -o Cid_qc_MLM_Population
+
+# Draw MLM Manhattan and QQ plots
+Rscript "$SCRIPT/GWAS_QQAndManhattan_tiff.R" \
+    Cid_qc_MLM_Population.ps \
+    "$GWAS_DIR"/Cid_emmax.map \
+    Cid_qc_MLM_Population
+
+## FarmCPU with additional population covariate
+# Prepare Population covariate
+awk 'BEGIN{print "IID\tPopulation"}
+{
+    print $1"\t0"
+}' "$P_LIST" > Population.covar.txt
+
+awk '{
+    print $1"\t1"
+}' "$R_LIST" >> Population.covar.txt
+
+conda activate RrMVP
+Rscript "$SCRIPT/rMVP_population.R" \
+    "$GWAS_DIR"/tmp.phen \
+    "$GWAS_DIR"/Cid_qc \
+    "$GWAS_DIR"/Cid_qc.map1 \
+    Population.covar.txt
+conda deactivate
+
+# Extract FarmCPU results
+sed 's/"//g' pheno1.FarmCPU.csv \
+    | sed 's/,/\t/g' \
+    | awk '{
+        if(NR==1){next}
+        print $1"\t"$5"\t"$6"\t"$7
+    }' \
+    > pheno1.FarmCPU.ps
+
+# Generate FarmCPU map file
+sed 's/"//g' pheno1.FarmCPU.csv \
+    | sed 's/,/\t/g' \
+    |awk '{
+        if(NR==1){next}
+        print $2"\t"$1"\t0\t"$3
+    }' \
+    > pheno1.FarmCPU.map
+
+# Draw MLM Manhattan and QQ plots
+Rscript "$SCRIPT/GWAS_QQAndManhattan_tiff_13.R" \
+    pheno1.FarmCPU.ps \
+    pheno1.FarmCPU.map \
+    Cid_qc_FarmCPU_Population
